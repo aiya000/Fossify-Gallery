@@ -14,6 +14,7 @@ import org.fossify.gallery.extensions.toSmbRecycleBinPath
 import org.fossify.gallery.extensions.updateDBMediaPath
 import org.fossify.gallery.models.Medium
 import java.io.File
+import java.io.OutputStream
 
 // Changes the share on the user's behalf and keeps the cache in step with what was changed, the
 // same shape as PCloudWriter. The share is asked first and the rows follow only once it has
@@ -318,17 +319,34 @@ class SmbWriter(private val context: Context) {
     // several gigabytes travels as fast as a thumbnail -- which is the whole reason a move within
     // one storage is worth having as its own case, instead of a copy followed by a delete.
     //
-    // A name the destination already has gets a number, the way a copy into a folder does: the
-    // user picked a folder and not a name, so a collision there is not theirs to be asked about.
+    // It goes to the path [decision] settled on, which the transfer decides with the user: a name
+    // the destination already has is not moved onto unless they said so (TransferConflict). A
+    // move over a file that is there puts that file aside first and drops it only once the move
+    // has landed, the way overwriteFile() does, so a move that fails leaves both where they were.
     // The rows and the cached copies follow, since what moved is the same bytes under a new path
-    fun moveFileTo(path: String, destinationFolder: String): String {
+    fun moveFileTo(path: String, decision: NameDecision): String {
+        val newPath = decision.target()
+
+        val destinationFolder = newPath.getParentPath()
         // Another share is not "within" anything: nothing but a copy of the bytes gets a file
         // there, and a move there is SmbTransferService's SHARE_TO_SHARE (#154)
         require(smbConnectionIdOf(path) == smbConnectionIdOf(destinationFolder)) { "$path and $destinationFolder are on different shares" }
         // read before the rows move, so the cached copies can be found under their old name
         val medium = context.mediaDB.getMediumByPath(path)
-        val newPath = availableName(destinationFolder, path.getFilenameFromPath()) { SmbClient.fileExists(context, it) }
-        SmbClient.moveTo(context, path, newPath)
+        if (decision is NameDecision.Overwrite) {
+            val replaced = context.mediaDB.getMediumByPath(newPath)
+            replacing(newPath) { SmbClient.moveTo(context, path, newPath) }
+            // what was written over has no file any more; its row would hold the path the moved
+            // medium is about to take
+            replaced?.let {
+                SmbFileCache(context).deleteCopy(newPath, it.size, it.modified)
+                RemoteVideoCache(context).deleteCopy(newPath, it.size, it.modified)
+                context.mediaDB.deleteMediumPath(newPath)
+            }
+        } else {
+            SmbClient.moveTo(context, path, newPath)
+        }
+
         GalleryDatabase.getInstance(context).runInTransaction {
             context.updateDBMediaPath(path, newPath)
         }
@@ -358,16 +376,64 @@ class SmbWriter(private val context: Context) {
     // nothing the user made is lost even when the stash cannot be put back
     fun overwriteFile(path: String, localPath: String) {
         val local = File(localPath)
-        val name = path.getFilenameFromPath()
-        val stashPath = "$path.$STASH_SUFFIX"
         // read before anything moves, so the cached copies can still be told by their old name
         val medium = context.mediaDB.getMediumByPath(path)
-        SmbClient.rename(context, path, "$name.$STASH_SUFFIX")
-
-        try {
+        replacing(path) {
             SmbClient.create(context, path) { output -> local.inputStream().use { it.copyTo(output) } }
             // the gallery sorts by this, and a medium written over is a medium changed just now
             SmbClient.setModified(context, path, local.lastModified())
+        }
+
+        medium?.let {
+            // The size and the modification time are what name a cached copy, so the copies of
+            // what was there before are dropped while the row still says which ones they are.
+            // The row then moves on to the new pair, which is what stops the old copy being
+            // served for the new content
+            SmbFileCache(context).deleteCopy(path, it.size, it.modified)
+            RemoteVideoCache(context).deleteCopy(path, it.size, it.modified)
+            context.mediaDB.updateSizeAndModified(path = path, size = local.length(), modified = local.lastModified())
+        }
+
+        // the folder's thumbnail may be this medium, and the folder's own row counts its bytes
+        context.rebuildDirectoryRow(path.getParentPath())
+        Log.i(TAG, "Wrote over \"${path.getFilenameFromPath()}\" on the share")
+    }
+
+    // Writes a new file at the path [decision] settled on, its bytes coming from [write], for a
+    // transfer onto the share. Written over, what was there goes the way overwriteFile() puts it
+    // aside, and its rows and cached copies go with it: the walk the transfer ends with finds the
+    // new file and makes rows of its own
+    fun writeFile(decision: NameDecision, write: (OutputStream) -> Unit) {
+        when (decision) {
+            is NameDecision.Create -> SmbClient.create(context, decision.path, write)
+            is NameDecision.Overwrite -> {
+                val medium = context.mediaDB.getMediumByPath(decision.path)
+                replacing(decision.path) { SmbClient.create(context, decision.path, write) }
+                medium?.let {
+                    SmbFileCache(context).deleteCopy(decision.path, it.size, it.modified)
+                    RemoteVideoCache(context).deleteCopy(decision.path, it.size, it.modified)
+                    context.mediaDB.deleteMediumPath(decision.path)
+                }
+            }
+        }
+    }
+
+    // Runs [write], which puts a new file at [path], with what is at [path] now put aside under
+    // a stash name for as long as it runs. The share has no "replace this file" request of its
+    // own: create() refuses a name that is taken, and opening the file that is there to write
+    // over it in place would leave a torn medium behind if the write broke off half way. So the
+    // original is renamed aside first -- one request, nothing downloaded or uploaded again for
+    // it -- and only once [write] has landed is the stash deleted. When it fails the stash is
+    // given its name back, so what is on the share afterwards is either the old file or the new
+    // one, never neither. This is PCloudWriter.overwriteFile() built out of the requests the
+    // share has
+    private fun replacing(path: String, write: () -> Unit) {
+        val name = path.getFilenameFromPath()
+        val stashPath = "$path.$STASH_SUFFIX"
+        SmbClient.rename(context, path, "$name.$STASH_SUFFIX")
+
+        try {
+            write()
         } catch (e: Exception) {
             try {
                 SmbClient.rename(context, stashPath, name)
@@ -382,19 +448,6 @@ class SmbWriter(private val context: Context) {
         }
 
         SmbClient.delete(context, stashPath)
-        medium?.let {
-            // The size and the modification time are what name a cached copy, so the copies of
-            // what was there before are dropped while the row still says which ones they are.
-            // The row then moves on to the new pair, which is what stops the old copy being
-            // served for the new content
-            SmbFileCache(context).deleteCopy(path, it.size, it.modified)
-            RemoteVideoCache(context).deleteCopy(path, it.size, it.modified)
-            context.mediaDB.updateSizeAndModified(path = path, size = local.length(), modified = local.lastModified())
-        }
-
-        // the folder's thumbnail may be this medium, and the folder's own row counts its bytes
-        context.rebuildDirectoryRow(path.getParentPath())
-        Log.i(TAG, "Wrote over \"$name\" on the share")
     }
 
     // What the share renamed is the same bytes, so whatever was fetched or downloaded for it is

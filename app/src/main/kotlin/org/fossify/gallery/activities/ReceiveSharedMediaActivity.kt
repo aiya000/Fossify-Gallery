@@ -1,5 +1,6 @@
 package org.fossify.gallery.activities
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -15,7 +16,9 @@ import org.fossify.commons.models.FileDirItem
 import org.fossify.gallery.R
 import org.fossify.gallery.extensions.tryCopyMoveFilesTo
 import org.fossify.gallery.helpers.SHARED_MEDIA_DIR
+import org.fossify.gallery.helpers.TransferConflicts
 import org.fossify.gallery.jobs.PCloudTransferService
+import org.fossify.gallery.jobs.SmbTransferService
 import java.io.File
 
 // Takes the images and videos handed over by Android's share sheet and copies them into a
@@ -27,11 +30,12 @@ import java.io.File
 // is shared as, and those files are what the ordinary copy then moves on. The conflict
 // dialog, the progress and the media scan come along with it unchanged.
 //
-// A pCloud folder can be picked too, and then the ordinary copy hands the staged files to the
-// transfer service. That service outlives this screen and reads the staged files as it
-// uploads, so each share stages into a folder of its own and drops it only once the transfers
-// are through. A name already taken on pCloud is uploaded as "name (2)" without asking, the
-// way every other copy into pCloud does it.
+// A pCloud folder or a folder of a share can be picked too, and then the ordinary copy hands the
+// staged files to a transfer service. That service outlives this screen and reads the staged
+// files as it uploads, so each share stages into a folder of its own and drops it only once the
+// transfers are through. A name already taken there is not written: the transfer keeps it as a
+// TransferConflict and its notification asks what to do with it, so a staged file a conflict is
+// still waiting on is kept until it has been answered and its retry is through.
 //
 // The activity has no layout of its own, so nothing is left on screen once the picker is
 // gone. That is why the picker reports a cancel: without it this would sit there invisible,
@@ -177,30 +181,51 @@ class ReceiveSharedMediaActivity : SimpleActivity() {
     }
 
     // An upload reads the staged copies from the transfer service, which carries on without
-    // this screen, so they are dropped when the run of transfers ends rather than now. The
-    // listener holds the folder and not this activity, and a run that never ends leaves the
-    // folder to the sweep at the top of the next share
+    // this screen, so they are dropped when the transfers end rather than now. Which service the
+    // copy went to is not said, so both are listened to, and nothing goes while either still has
+    // work: one that ends first must not take the files from under the other. The listener holds
+    // the folder and not this activity, and a run that never ends leaves the folder to the sweep
+    // at the top of the next share
     private fun leaveStagedMediaToTheTransferAndFinish() {
         val stagingDir = stagingDir
         lateinit var onTransfersEnded: () -> Unit
         onTransfersEnded = {
-            PCloudTransferService.removeListener(onTransfersEnded)
-            ensureBackgroundThread {
-                stagingDir.deleteRecursively()
+            if (!PCloudTransferService.isBusy() && !SmbTransferService.isBusy()) {
+                PCloudTransferService.removeListener(onTransfersEnded)
+                SmbTransferService.removeListener(onTransfersEnded)
+                val context = applicationContext
+                ensureBackgroundThread {
+                    dropStaging(context, stagingDir)
+                }
             }
         }
 
         PCloudTransferService.addListener(onTransfersEnded)
+        SmbTransferService.addListener(onTransfersEnded)
         finish()
     }
 
-    // Everything a share left behind long enough ago that nothing can still be reading it
+    // Everything a share left behind long enough ago that nothing can still be reading it,
+    // but for the files a conflict is still waiting on
     private fun dropStaleStagingDirs() {
         val staleBefore = System.currentTimeMillis() - STALE_STAGING_MILLIS
         File(cacheDir, SHARED_MEDIA_DIR).listFiles()?.forEach { dir ->
             if (dir.isDirectory && dir.lastModified() < staleBefore) {
-                dir.deleteRecursively()
+                dropStaging(this, dir)
             }
         }
     }
+}
+
+// A share's staging folder, but for the files a transfer conflict is still waiting on: they are
+// what the answer to it will copy, and the folder goes with the last of them in a later sweep
+private fun dropStaging(context: Context, dir: File) {
+    val pending = TransferConflicts.pendingSources(context)
+    val files = dir.listFiles().orEmpty()
+    if (files.none { it.absolutePath in pending }) {
+        dir.deleteRecursively()
+        return
+    }
+
+    files.filter { it.absolutePath !in pending }.forEach { it.deleteRecursively() }
 }

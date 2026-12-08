@@ -40,10 +40,18 @@ import org.fossify.gallery.helpers.PCloudFileCache
 import org.fossify.gallery.helpers.PCloudWriter
 import org.fossify.gallery.helpers.RemoteScanScheduler
 import org.fossify.gallery.helpers.SmbClient
+import org.fossify.gallery.helpers.NameTakenException
+import org.fossify.gallery.helpers.OnNameTaken
+import org.fossify.gallery.helpers.SmbWriter
+import org.fossify.gallery.helpers.TransferConflict
+import org.fossify.gallery.helpers.TransferConflicts
 import org.fossify.gallery.helpers.availableName
+import org.fossify.gallery.helpers.decideName
+import org.fossify.gallery.helpers.target
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
@@ -72,7 +80,10 @@ class PCloudTransferService : Service() {
     // sourcePaths are local paths for an upload and pCloud pseudo paths otherwise; the
     // destination is a folder of the other kind, a pCloud folder for WITHIN_PCLOUD, and a folder
     // of a share for ONTO_SHARE
-    class Job(val kind: Kind, val sourcePaths: List<String>, val destination: String, val isCopy: Boolean)
+    // [onTaken] is what a name already taken in a pCloud or share destination gets: FAIL keeps the
+    // file as a TransferConflict for the user to answer, the other two are those answers. A
+    // download to the device numbers its files whatever this says
+    class Job(val kind: Kind, val sourcePaths: List<String>, val destination: String, val isCopy: Boolean, val onTaken: OnNameTaken = OnNameTaken.FAIL)
 
     companion object {
         private const val TAG = "PCloudTransfer"
@@ -105,10 +116,17 @@ class PCloudTransferService : Service() {
         fun removeListener(listener: () -> Unit) {
             listeners.remove(listener)
         }
+
+        // whether a job is running or waiting, for a caller that must not take away files a job
+        // may still read
+        fun isBusy(): Boolean = synchronized(queue) { isWorking.get() || queue.isNotEmpty() }
     }
 
     // why the last file of a run failed, for the result notification
     private var lastFailure: String? = null
+
+    // the files of a run that were not written because their name was taken
+    private val conflicts = ArrayList<TransferConflict>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -132,6 +150,7 @@ class PCloudTransferService : Service() {
         var transferred = 0
         var failed = 0
         lastFailure = null
+        conflicts.clear()
         try {
             while (true) {
                 val job = synchronized(queue) {
@@ -148,8 +167,11 @@ class PCloudTransferService : Service() {
             }
         } finally {
             isWorking.set(false)
+            // kept before anything is said about them, so that the notification never leads to
+            // a question that is not there yet
+            TransferConflicts.add(this, conflicts)
             if (transferred + failed > 0) {
-                showResult(transferred, failed)
+                showResult(transferred, failed, conflicts.size)
             }
 
             Handler(Looper.getMainLooper()).post {
@@ -173,6 +195,13 @@ class PCloudTransferService : Service() {
         var failed = 0
         val writer = PCloudWriter(this)
         val newLocalPaths = ArrayList<String>()
+        // the names the pCloud destination has, asked once per job and kept up to date with
+        // what this job writes there; see decideName()
+        val namesThere by lazy { HashSet(writer.fileNamesIn(job.destination)) }
+        val pCloudDecision = { path: String ->
+            decideName(job.destination, path.getFilenameFromPath(), job.onTaken) { it.getFilenameFromPath() in namesThere }
+                .also { namesThere.add(it.target().getFilenameFromPath()) }
+        }
 
         for ((index, path) in job.sourcePaths.withIndex()) {
             showProgress(buildNotification(progressText(job, index, total), index, total, progressDetail(job)))
@@ -184,7 +213,7 @@ class PCloudTransferService : Service() {
             try {
                 when (job.kind) {
                     Kind.UPLOAD -> {
-                        writer.uploadFile(path, job.destination)
+                        writer.uploadFile(path, pCloudDecision(path))
                         if (!job.isCopy) {
                             deleteLocalFile(path)
                         }
@@ -198,20 +227,27 @@ class PCloudTransferService : Service() {
                     }
 
                     Kind.WITHIN_PCLOUD -> if (job.isCopy) {
-                        writer.copyFileTo(path, job.destination)
+                        writer.copyFileTo(path, pCloudDecision(path))
                     } else {
-                        writer.moveFileTo(path, job.destination)
+                        writer.moveFileTo(path, pCloudDecision(path))
                     }
 
                     // pCloud's own file goes only once the share has the whole of the copy
                     Kind.ONTO_SHARE -> {
-                        copyOntoShare(path, job.destination)
+                        copyOntoShare(path, job.destination, job.onTaken)
                         if (!job.isCopy) {
                             writer.deleteFiles(listOf(path))
                         }
                     }
                 }
                 done++
+            } catch (e: NameTakenException) {
+                // nothing was written and the file is still where it came from; the user is
+                // asked what to do with it once the run is through
+                failed++
+                conflicts.add(TransferConflict(UUID.randomUUID().toString(), TransferConflict.Service.PCLOUD, job.kind.name, path, job.destination, job.isCopy, e.existingPath))
+                lastFailure = getString(R.string.transfer_name_taken, e.existingPath.getFilenameFromPath())
+                Log.i(TAG, "$path not written: ${e.message}")
             } catch (e: PCloudException) {
                 failed++
                 lastFailure = e.message
@@ -314,14 +350,14 @@ class PCloudTransferService : Service() {
     }
 
     // Writes a file of pCloud into a folder of a share, the way a copy onto the share from the
-    // device writes: the folder made first, a free name, nothing written over, and a write that
-    // broke off taken back off the share by create(). Streamed straight through, nothing kept on
-    // the device; the medium's modification time is put on the copy afterwards
-    private fun copyOntoShare(path: String, destinationFolder: String) {
+    // device writes: the folder made first, a name taken there settled by [onTaken], and a write
+    // that broke off taken back off the share by create(). Streamed straight through, nothing
+    // kept on the device; the medium's modification time is put on the copy afterwards
+    private fun copyOntoShare(path: String, destinationFolder: String, onTaken: OnNameTaken) {
         SmbClient.createFolder(this, destinationFolder)
-        val target = availableName(destinationFolder, path.getFilenameFromPath()) { SmbClient.fileExists(this, it) }
-        SmbClient.create(this, target) { writePCloudFile(path, it) }
-        modifiedOf(path)?.let { SmbClient.setModified(this, target, it) }
+        val decision = decideName(destinationFolder, path.getFilenameFromPath(), onTaken) { SmbClient.fileExists(this, it) }
+        SmbWriter(this).writeFile(decision) { writePCloudFile(path, it) }
+        modifiedOf(path)?.let { SmbClient.setModified(this, decision.target(), it) }
     }
 
     // The file's bytes, from the local copy when the fullscreen view already fetched one, from
@@ -400,7 +436,7 @@ class PCloudTransferService : Service() {
         }
     }
 
-    private fun showResult(transferred: Int, failed: Int) {
+    private fun showResult(transferred: Int, failed: Int, taken: Int) {
         val text = if (failed == 0) {
             getString(R.string.pcloud_transfer_done, transferred)
         } else {
@@ -420,6 +456,7 @@ class PCloudTransferService : Service() {
                     setStyle(NotificationCompat.BigTextStyle().bigText(failure))
                 }
             }
+            .leadToTransferConflicts(this, taken)
             .build()
         getSystemService(NotificationManager::class.java).notify(RESULT_NOTIFICATION_ID, notification)
     }

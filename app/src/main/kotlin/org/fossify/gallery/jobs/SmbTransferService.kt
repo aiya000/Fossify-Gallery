@@ -40,7 +40,14 @@ import org.fossify.gallery.helpers.SmbClient
 import org.fossify.gallery.helpers.SmbFileCache
 import org.fossify.gallery.helpers.RemoteVideoCache
 import org.fossify.gallery.helpers.SmbWriter
+import org.fossify.gallery.helpers.NameDecision
+import org.fossify.gallery.helpers.NameTakenException
+import org.fossify.gallery.helpers.OnNameTaken
+import org.fossify.gallery.helpers.TransferConflict
+import org.fossify.gallery.helpers.TransferConflicts
 import org.fossify.gallery.helpers.availableName
+import org.fossify.gallery.helpers.decideName
+import org.fossify.gallery.helpers.target
 import org.fossify.gallery.helpers.smbConnectionIdOf
 import java.io.File
 import java.io.IOException
@@ -90,7 +97,11 @@ class SmbTransferService : Service() {
     // [isCopy] false leaves nothing behind on the side the files came from. WITHIN_SHARE is
     // always a move within one share, the rename; a copy there, and anything onto another share,
     // is SHARE_TO_SHARE
-    class Job(val kind: Kind, val sourcePaths: List<String>, val destination: String, val isCopy: Boolean = true)
+    //
+    // [onTaken] is what a name already taken in a pCloud or share destination gets: FAIL keeps the
+    // file as a TransferConflict for the user to answer, the other two are those answers. A copy
+    // to the device numbers its files whatever this says
+    class Job(val kind: Kind, val sourcePaths: List<String>, val destination: String, val isCopy: Boolean = true, val onTaken: OnNameTaken = OnNameTaken.FAIL)
 
     companion object {
         private const val TAG = "SmbTransfer"
@@ -126,10 +137,17 @@ class SmbTransferService : Service() {
         fun removeListener(listener: () -> Unit) {
             listeners.remove(listener)
         }
+
+        // whether a job is running or waiting, for a caller that must not take away files a job
+        // may still read
+        fun isBusy(): Boolean = synchronized(queue) { isWorking.get() || queue.isNotEmpty() }
     }
 
     // why the last file of a run failed, for the result notification
     private var lastFailure: String? = null
+
+    // the files of a run that were not written because their name was taken
+    private val conflicts = ArrayList<TransferConflict>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -156,6 +174,7 @@ class SmbTransferService : Service() {
         // all keeps the copy wording, since there is one line for the whole run
         var movesOnly = true
         lastFailure = null
+        conflicts.clear()
         try {
             while (true) {
                 val job = synchronized(queue) {
@@ -173,8 +192,11 @@ class SmbTransferService : Service() {
             }
         } finally {
             isWorking.set(false)
+            // kept before anything is said about them, so that the notification never leads to
+            // a question that is not there yet
+            TransferConflicts.add(this, conflicts)
             if (copied + failed > 0) {
-                showResult(copied, failed, movesOnly)
+                showResult(copied, failed, movesOnly, conflicts.size)
             }
 
             Handler(Looper.getMainLooper()).post {
@@ -198,6 +220,12 @@ class SmbTransferService : Service() {
         var failed = 0
         val writer = SmbWriter(this)
         val newLocalPaths = ArrayList<String>()
+        // a share is asked about each name as it comes; pCloud is asked for the folder's names
+        // once per job, and kept up to date with what this job writes there (decideName())
+        val pCloudNames by lazy { HashSet(PCloudWriter(this).fileNamesIn(job.destination)) }
+        val shareDecision = { path: String ->
+            decideName(job.destination, path.getFilenameFromPath(), job.onTaken) { SmbClient.fileExists(this, it) }
+        }
 
         for ((index, path) in job.sourcePaths.withIndex()) {
             showProgress(buildNotification(progressText(job, index, total), index, total, progressDetail(job)))
@@ -218,29 +246,46 @@ class SmbTransferService : Service() {
                     }
 
                     Kind.TO_PCLOUD -> {
-                        copyToPCloud(path, job.destination)
+                        if (!config.isPCloudLoggedIn) {
+                            throw IOException(getString(R.string.pcloud_log_in_required))
+                        }
+
+                        // decided before anything is read off the share: a name that is taken
+                        // costs no download
+                        val decision = decideName(job.destination, path.getFilenameFromPath(), job.onTaken) { it.getFilenameFromPath() in pCloudNames }
+                        copyToPCloud(path, decision)
+                        pCloudNames.add(decision.target().getFilenameFromPath())
                         if (!job.isCopy) {
                             writer.deleteFiles(listOf(path))
                         }
                     }
 
                     Kind.FROM_DEVICE -> {
-                        copyFromDevice(path, job.destination)
+                        SmbClient.createFolder(this, job.destination)
+                        copyFromDevice(path, shareDecision(path))
                         if (!job.isCopy) {
                             deleteLocalFile(path)
                         }
                     }
 
-                    Kind.WITHIN_SHARE -> writer.moveFileTo(path, job.destination)
+                    Kind.WITHIN_SHARE -> writer.moveFileTo(path, shareDecision(path))
 
                     Kind.SHARE_TO_SHARE -> {
-                        copyOntoShare(path, job.destination)
+                        SmbClient.createFolder(this, job.destination)
+                        copyOntoShare(path, shareDecision(path))
                         if (!job.isCopy) {
                             writer.deleteFiles(listOf(path))
                         }
                     }
                 }
                 done++
+            } catch (e: NameTakenException) {
+                // nothing was written and the file is still where it came from; the user is
+                // asked what to do with it once the run is through
+                failed++
+                conflicts.add(TransferConflict(UUID.randomUUID().toString(), TransferConflict.Service.SMB, job.kind.name, path, job.destination, job.isCopy, e.existingPath))
+                lastFailure = getString(R.string.transfer_name_taken, e.existingPath.getFilenameFromPath())
+                Log.i(TAG, "$path not written: ${e.message}")
             } catch (e: PCloudException) {
                 failed++
                 lastFailure = e.message
@@ -393,15 +438,11 @@ class SmbTransferService : Service() {
 
     // Sends the file on to pCloud. It goes through a file on the device first: pCloud is told
     // the length up front, and the share does not promise one for a stream it is still reading
-    private fun copyToPCloud(path: String, destinationFolder: String) {
-        if (!config.isPCloudLoggedIn) {
-            throw IOException(getString(R.string.pcloud_log_in_required))
-        }
-
+    private fun copyToPCloud(path: String, decision: NameDecision) {
         val dir = File(File(cacheDir, STAGING_DIR), UUID.randomUUID().toString())
         try {
             val staged = stagedCopy(path, dir)
-            PCloudWriter(this).uploadFile(staged.absolutePath, destinationFolder)
+            PCloudWriter(this).uploadFile(staged.absolutePath, decision)
         } finally {
             // the cache survives the app being killed, so a staging directory left behind here
             // would stay until the system is short of space
@@ -422,18 +463,17 @@ class SmbTransferService : Service() {
         return staged
     }
 
-    // Writes a file of the device into a folder on the share. The folder is made first: it is a
-    // folder the user picked out of the cache, and the share need not still have it. A name that
-    // is taken there gets a number, the same way a copy to the device does it.
+    // Writes a file of the device into a folder on the share, at the path [decision] settled on.
+    // The caller makes the folder first: it is a folder the user picked out of the cache, and the
+    // share need not still have it.
     //
     // The share stamps a file it has just been handed with its own clock, so the device file's
     // modification time is put back on afterwards. The gallery sorts by that time, and a copy
     // that kept the share's would sort to the top of the folder instead of where it belongs --
     // the same reason keepShareModified() exists for the other direction
-    private fun copyFromDevice(localPath: String, destinationFolder: String) {
-        SmbClient.createFolder(this, destinationFolder)
-        val target = availableName(destinationFolder, localPath.getFilenameFromPath()) { SmbClient.fileExists(this, it) }
-        SmbClient.create(this, target) { output ->
+    private fun copyFromDevice(localPath: String, decision: NameDecision) {
+        val target = decision.target()
+        SmbWriter(this).writeFile(decision) { output ->
             val input = getFileInputStreamSync(localPath) ?: throw IOException("Could not open $localPath for reading")
             input.use { it.copyTo(output) }
         }
@@ -447,17 +487,15 @@ class SmbTransferService : Service() {
     }
 
     // Writes a file of a share into a folder of a share, the same share or another, the way
-    // copyFromDevice() writes a file of the device: the folder made first, a free name, nothing
-    // written over. The bytes come down off the share and go straight back up, with nothing
+    // copyFromDevice() writes a file of the device, at the path [decision] settled on. The bytes come down off the share and go straight back up, with nothing
     // staged on the device -- the share says how long the file is, and readShareFile() refuses
     // a short read, which create() then takes back off the share.
     //
     // The original's modification time is put on the copy, from its row, for the reason
     // keepShareModified() gives
-    private fun copyOntoShare(path: String, destinationFolder: String) {
-        SmbClient.createFolder(this, destinationFolder)
-        val target = availableName(destinationFolder, path.getFilenameFromPath()) { SmbClient.fileExists(this, it) }
-        SmbClient.create(this, target) { output ->
+    private fun copyOntoShare(path: String, decision: NameDecision) {
+        val target = decision.target()
+        SmbWriter(this).writeFile(decision) { output ->
             readShareFile(path) { it.copyTo(output) }
         }
 
@@ -550,7 +588,7 @@ class SmbTransferService : Service() {
         }
     }
 
-    private fun showResult(copied: Int, failed: Int, movesOnly: Boolean) {
+    private fun showResult(copied: Int, failed: Int, movesOnly: Boolean, taken: Int) {
         val text = when {
             failed == 0 && movesOnly -> getString(R.string.smb_transfer_moved, copied)
             failed == 0 -> getString(R.string.smb_transfer_done, copied)
@@ -571,6 +609,7 @@ class SmbTransferService : Service() {
                     setStyle(NotificationCompat.BigTextStyle().bigText(failure))
                 }
             }
+            .leadToTransferConflicts(this, taken)
             .build()
         getSystemService(NotificationManager::class.java).notify(RESULT_NOTIFICATION_ID, notification)
     }

@@ -243,6 +243,20 @@
     <string name="smb_transfer_done_with_failures">Network share: %1$d files copied, %2$d failed</string>
     <string name="smb_transfer_moved">Network share: %1$d files moved</string>
     <string name="smb_transfer_moved_with_failures">Network share: %1$d files moved, %2$d failed</string>
+    <!-- a copy or move onto pCloud or a network share that found the name taken, see TransferConflict -->
+    <string name="transfer_name_taken">"%s" is already there, so it was not written</string>
+    <plurals name="transfer_names_taken_tap">
+        <item quantity="one">%d file was not written because a file of that name is already there. Tap to choose what to do</item>
+        <item quantity="other">%d files were not written because files of those names are already there. Tap to choose what to do</item>
+    </plurals>
+    <string name="transfer_conflict_existing">Already there</string>
+    <string name="transfer_conflict_incoming">Being copied</string>
+    <string name="transfer_conflict_where">In %s</string>
+    <string name="transfer_conflict_progress">%1$d of %2$d</string>
+    <string name="transfer_conflict_number">Copy with a number</string>
+    <string name="transfer_conflict_same_for_rest">Do the same for the rest</string>
+    <string name="transfer_conflict_none">Nothing is waiting to be decided</string>
+    <string name="transfer_conflict_retrying">Writing them again in the background</string>
     <string name="shared_media_none">No images or videos were shared</string>
     <string name="shared_media_unreadable">The shared images and videos could not be read</string>
     <string name="shared_media_preparing">Preparing the shared media…</string>

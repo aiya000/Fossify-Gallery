@@ -254,15 +254,41 @@ object PCloudApi {
         return json.getJSONObject("metadata").getLong("folderid")
     }
 
-    // a copy of the file into the folder with the given id, under the same name; a name that
-    // is taken there gets a number appended by pCloud rather than being overwritten
-    fun copyFileTo(apiHost: String, accessToken: String, remotePath: String, toFolderId: Long) {
-        call(apiHost, accessToken, "copyfile", mapOf("path" to remotePath, "tofolderid" to toFolderId.toString(), "toname" to remotePath.substringAfterLast('/'), "noover" to "1"))
+    // a copy of the file into the folder with the given id, under [toName]. With [overwrite] a
+    // file of that name there is written over; without it, noover keeps pCloud from doing that
+    fun copyFileTo(apiHost: String, accessToken: String, remotePath: String, toFolderId: Long, toName: String, overwrite: Boolean) {
+        val params = mutableMapOf("path" to remotePath, "tofolderid" to toFolderId.toString(), "toname" to toName)
+        if (!overwrite) {
+            params["noover"] = "1"
+        }
+
+        call(apiHost, accessToken, "copyfile", params)
     }
 
     // renamefile with a destination folder moves the file; it keeps its id and content hash
-    fun moveFileTo(apiHost: String, accessToken: String, remotePath: String, toFolderId: Long) {
-        call(apiHost, accessToken, "renamefile", mapOf("path" to remotePath, "tofolderid" to toFolderId.toString(), "toname" to remotePath.substringAfterLast('/')))
+    fun moveFileTo(apiHost: String, accessToken: String, remotePath: String, toFolderId: Long, toName: String) {
+        call(apiHost, accessToken, "renamefile", mapOf("path" to remotePath, "tofolderid" to toFolderId.toString(), "toname" to toName))
+    }
+
+    // The names of the files directly in a folder, asked of pCloud and not of the cache: a
+    // transfer is about to decide by them whether a name is taken, and a file put there from
+    // elsewhere since the last scan has no row yet. A folder pCloud does not have holds nothing
+    fun fileNamesIn(apiHost: String, accessToken: String, remotePath: String): Set<String> {
+        val json = try {
+            call(apiHost, accessToken, "listfolder", mapOf("path" to remotePath))
+        } catch (e: PCloudException) {
+            if (e.result == PCLOUD_RESULT_DIRECTORY_NOT_FOUND) {
+                return emptySet()
+            }
+
+            throw e
+        }
+
+        val contents = json.getJSONObject("metadata").optJSONArray("contents") ?: return emptySet()
+        return (0 until contents.length())
+            .map { contents.getJSONObject(it) }
+            .filterNot { it.optBoolean("isfolder") }
+            .mapTo(HashSet()) { it.getString("name") }
     }
 
     // Uploads one file into the folder with the given id as a multipart POST; the body is

@@ -96,6 +96,14 @@
             into a folder the user picks. It has no UI of its own, only the folder picker, so
             it is translucent and stays out of the recents list
         -->
+        <!-- where a transfer's notification leads when it left files out because their name was taken -->
+        <activity
+            android:name=".activities.TransferConflictActivity"
+            android:configChanges="orientation|keyboardHidden|screenSize"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/TranslucentTheme" />
+
         <activity
             android:name=".activities.ReceiveSharedMediaActivity"
             android:configChanges="orientation|keyboardHidden|screenSize"

@@ -194,8 +194,9 @@ else
     fail "the copy is dated $actual_modified, the file on the device is dated $expected_modified"
 fi
 
-# What availableName() decides, seen through the whole path rather than in a unit test: the same
-# file copied twice does not overwrite the first copy
+# What a name already taken on the share gets (TransferConflict): the second copy of the same
+# file is not written at all -- not over the first, and not beside it as "(1)" behind the user's
+# back -- and the result notification says it failed and leads to the question of what to do
 step "copying the same file a second time"
 if ! ui_wait_text "$FIXTURE_DEVICE_SOURCE_FILE" 60 "70-grid-again"; then
     fail "the grid did not come back after the copy"
@@ -234,16 +235,57 @@ sleep 2
 logcat_reset
 ui_tap_exact_text "OK" "70-picker-ok"
 
-if ! wait_for_log "Copied 1 of 1 onto the share" 300 "70-copy-again"; then
-    fail "the second copy never finished"
+if ! wait_for_log "Copied 0 of 1 onto the share to .*, 1 failed" 300 "70-copy-again"; then
+    fail "the second copy did not end as one file not written"
     screenshot "70-no-second-copy"
     finish
 fi
 
 if [ -f "$second_copy_on_host" ]; then
-    pass "the second copy was numbered rather than written over the first"
+    fail "$second_copy_on_host is there; the taken name was numbered without asking"
 else
-    fail "$second_copy_on_host is not there; the second copy may have overwritten the first"
+    pass "the second copy was not written beside the first without asking"
+fi
+
+if [ "$(stat -c %s "$first_copy_on_host")" = "$expected_size" ]; then
+    pass "and the first copy is still whole"
+else
+    fail "the first copy is no longer $expected_size bytes; the second may have been written over it"
+fi
+
+# The way the user gets there: the result notification, tapped. It is the last thing the service
+# posts and it does not change afterwards, so the shade holds still for a dump the way the scan's
+# notification does not (agents/tests/the-scan-notification-cannot-be-tapped.md)
+step "the result notification leads to the question, and \"Copy with a number\" writes it beside"
+"${ADB[@]}" shell cmd statusbar expand-notifications
+sleep 2
+if ! ui_tap_text "Tap to choose what to do" "70-conflict-notification"; then
+    fail "the result notification does not lead anywhere"
+    "${ADB[@]}" shell cmd statusbar collapse
+    screenshot "70-no-conflict-notification"
+    finish
+fi
+
+sleep 2
+if ! ui_wait_text "Copy with a number" 30 "70-conflict-dialog"; then
+    fail "the notification did not open the question of what to do with the file"
+    screenshot "70-no-conflict-dialog"
+    finish
+fi
+
+screenshot "70-conflict-dialog"
+logcat_reset
+ui_tap_text "Copy with a number" "70-conflict-number"
+if ! wait_for_log "Copied 1 of 1 onto the share" 300 "70-copy-numbered"; then
+    fail "the answer was never written"
+    screenshot "70-no-numbered-copy"
+    finish
+fi
+
+if [ -f "$second_copy_on_host" ]; then
+    pass "the answer wrote the copy beside the first, numbered"
+else
+    fail "$second_copy_on_host is not there after \"Copy with a number\""
     ls -l "$destination_dir_on_host" | sed 's/^/     /'
 fi
 
@@ -253,6 +295,8 @@ else
     fail "the first copy is no longer $expected_size bytes"
 fi
 
+# the question's screen finishes on its own once answered, and the folder's grid it stood over is
+# what the next step wants
 step "and the device still has what it had"
 # the point of copying rather than moving
 if "${ADB[@]}" shell "[ -f '$device_source' ] && echo yes" 2> /dev/null | tr -d '\r' | rg -q yes; then

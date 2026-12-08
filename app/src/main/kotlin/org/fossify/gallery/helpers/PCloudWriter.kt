@@ -309,17 +309,54 @@ class PCloudWriter(private val context: Context) {
         throw PCloudException(PCLOUD_RESULT_ALREADY_EXISTS, "no free name for $name")
     }
 
-    // A copy within pCloud, one API call, nothing downloaded. The cache learns of the copy
-    // when the destination is rescanned, which the caller does once its batch is through
-    fun copyFileTo(path: String, destinationFolder: String) {
-        PCloudApi.copyFileTo(apiHost, accessToken, path.toPCloudRemotePath(), folderIdOf(destinationFolder))
+    // The names of the files in a pCloud folder, as pCloud has them now; what a transfer asks
+    // before it decides whether a name is taken there (decideName())
+    fun fileNamesIn(folder: String): Set<String> = PCloudApi.fileNamesIn(apiHost, accessToken, folder.toPCloudRemotePath())
+
+    // A copy within pCloud, one API call, nothing downloaded, to the path [decision] settled on.
+    // The cache learns of the copy when the destination is rescanned, which the caller does once
+    // its batch is through. An overwrite is pCloud's own: the copy replaces the file in one call
+    fun copyFileTo(path: String, decision: NameDecision) {
+        val (target, overwrite) = when (decision) {
+            is NameDecision.Create -> decision.path to false
+            is NameDecision.Overwrite -> decision.path to true
+        }
+
+        // the row of what is written over says nothing true about the copy any more
+        if (overwrite) {
+            dropRowsOf(target)
+        }
+
+        PCloudApi.copyFileTo(apiHost, accessToken, path.toPCloudRemotePath(), folderIdOf(target.getParentPath()), target.getFilenameFromPath(), overwrite)
     }
 
-    // A move within pCloud, one API call. The rows follow the file like they do for a rename,
-    // and both folders get their Directory rows rebuilt. Answers the new path
-    fun moveFileTo(path: String, destinationFolder: String): String {
-        val newPath = "$destinationFolder/${path.substringAfterLast('/')}"
-        PCloudApi.moveFileTo(apiHost, accessToken, path.toPCloudRemotePath(), folderIdOf(destinationFolder))
+    // A move within pCloud, one API call, to the path [decision] settled on. The rows follow the
+    // file like they do for a rename, and both folders get their Directory rows rebuilt. A move
+    // over a file that is there puts that file aside first and drops it only once the move has
+    // landed, the way overwriteFile() does, so a move that fails leaves both where they were.
+    // Answers the new path
+    fun moveFileTo(path: String, decision: NameDecision): String {
+        val newPath = decision.target()
+
+        val destinationFolder = newPath.getParentPath()
+        val move = { PCloudApi.moveFileTo(apiHost, accessToken, path.toPCloudRemotePath(), folderIdOf(destinationFolder), newPath.getFilenameFromPath()) }
+        if (decision is NameDecision.Overwrite) {
+            val name = newPath.getFilenameFromPath()
+            val stashName = "$name.$STASH_SUFFIX"
+            PCloudApi.renameFile(apiHost, accessToken, newPath.toPCloudRemotePath(), stashName)
+            try {
+                move()
+            } catch (e: Exception) {
+                PCloudApi.renameFile(apiHost, accessToken, "$destinationFolder/$stashName".toPCloudRemotePath(), name)
+                throw e
+            }
+
+            PCloudApi.deleteFile(apiHost, accessToken, "$destinationFolder/$stashName".toPCloudRemotePath())
+            dropRowsOf(newPath)
+        } else {
+            move()
+        }
+
         carryDownloadedVideo(path, newPath)
         GalleryDatabase.getInstance(context).runInTransaction {
             context.updateDBMediaPath(path, newPath)
@@ -329,6 +366,16 @@ class PCloudWriter(private val context: Context) {
         refreshDirectory(path.getParentPath())
         refreshDirectory(destinationFolder)
         return newPath
+    }
+
+    // the rows of a file that is no longer what they describe, and the downloaded copy they name
+    private fun dropRowsOf(path: String) {
+        dropDownloadedVideo(path)
+        GalleryDatabase.getInstance(context).runInTransaction {
+            context.mediaDB.deleteMediumPath(path)
+            context.favoritesDB.deleteFavoritePath(path)
+            context.pCloudItemsDB.deleteItemPath(path)
+        }
     }
 
     // Writes a local file over an existing pCloud file, without ever leaving the medium
@@ -367,6 +414,20 @@ class PCloudWriter(private val context: Context) {
     // is rescanned, which the caller does once its batch is through
     fun uploadFile(localPath: String, destinationFolder: String) {
         uploadFile(localPath, destinationFolder, localPath.getFilenameFromPath(), overwrite = false)
+    }
+
+    // The same, to the path [decision] settled on. A file written over keeps the medium whole
+    // the way overwriteFile() does when the app has a row for it; without one there is no id to
+    // put the original aside by, and pCloud's own replace is what is left
+    fun uploadFile(localPath: String, decision: NameDecision) {
+        when (decision) {
+            is NameDecision.Create -> uploadFile(localPath, decision.path.getParentPath(), decision.path.getFilenameFromPath(), overwrite = false)
+            is NameDecision.Overwrite -> if (context.pCloudItemsDB.getItem(decision.path) != null) {
+                overwriteFile(decision.path, localPath)
+            } else {
+                uploadFile(localPath, decision.path.getParentPath(), decision.path.getFilenameFromPath(), overwrite = true)
+            }
+        }
     }
 
     private fun uploadFile(localPath: String, destinationFolder: String, name: String, overwrite: Boolean): PCloudApi.UploadedFile? {
