@@ -61,8 +61,10 @@ import org.fossify.gallery.helpers.STORAGE_FILTER_ALL
 import org.fossify.gallery.helpers.STORAGE_FILTER_LOCAL
 import org.fossify.gallery.helpers.STORAGE_FILTER_PCLOUD
 import org.fossify.gallery.helpers.placeFolder
+import org.fossify.gallery.helpers.canSwipeStorage
 import org.fossify.gallery.models.Directory
 import org.fossify.gallery.views.StorageChips
+import org.fossify.gallery.views.StorageSwipe
 import java.io.File
 
 /**
@@ -150,6 +152,7 @@ class PickDirectoryDialog(
 
         configureSearchView()
         configureStorageChips()
+        configureStorageSwipe()
 
         val builder = activity.getAlertDialogBuilder()
             .setPositiveButton(org.fossify.commons.R.string.ok, null)
@@ -342,15 +345,50 @@ class PickDirectoryDialog(
 
         val chips = storages.map { StorageChips.Chip(it, activity.storageLabel(it)) }
         setChips(chips, storageFilter)
-        onChipClicked = { tag ->
-            storageFilter = tag as Int
-            select(tag)
-            if (searchView.isSearchOpen) {
-                filterFolderListBySearchQuery(searchEditText.text.toString())
-            } else {
-                gotDirectories(allDirectories)
-            }
+        onChipClicked = { tag -> switchStorage(tag as Int) }
+    }
+
+    // a chip tapped and a sideways swipe of the list both end here
+    private fun switchStorage(newFilter: Int) {
+        storageFilter = newFilter
+        binding.directoriesStorages.select(newFilter)
+        if (searchView.isSearchOpen) {
+            filterFolderListBySearchQuery(searchEditText.text.toString())
+        } else {
+            gotDirectories(allDirectories)
         }
+    }
+
+    // The list turns to the chip next to the selected one when dragged sideways, the same
+    // gesture and the same order as the folder list's (StorageSwipe), so that the picker a share
+    // into the app opens on reads like the main screen. Only while the chips are up -- not
+    // inside a group, where they are put away -- and not inside a folder of grouped subfolders
+    // or while the list scrolls sideways, for the folder list's own reasons (canSwipeStorage)
+    private fun configureStorageSwipe() {
+        if (!hasStorageChips) {
+            return
+        }
+
+        binding.directoriesGrid.addOnItemTouchListener(
+            StorageSwipe(
+                context = activity,
+                page = binding.directoriesFastscroller,
+                hint = binding.directoriesStorageHint,
+                storages = { storages },
+                current = { storageFilter },
+                canSwipe = { isAnimating ->
+                    canSwipeStorage(
+                        storageCount = if (showStorageChips) storages.size else 0,
+                        isAnimating = isAnimating,
+                        scrollsHorizontally = config.scrollHorizontally && isGridViewType,
+                        isSelecting = (binding.directoriesGrid.adapter as? DirectoryAdapter)?.isSelecting() == true,
+                        isInsideGroup = currentGroupId != null,
+                        isInsideFolder = currentPathPrefix.isNotEmpty()
+                    )
+                },
+                onSwitch = { switchStorage(it) }
+            )
+        )
     }
 
     // favorites, the recycle bin and groups belong to no storage and always pass here, like they

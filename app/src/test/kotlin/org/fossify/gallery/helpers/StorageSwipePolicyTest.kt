@@ -1,6 +1,8 @@
 package org.fossify.gallery.helpers
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -50,5 +52,33 @@ class StorageSwipePolicyTest {
     @Test
     fun `not while folders are selected`() {
         assertFalse(can(isSelecting = true))
+    }
+}
+
+// Which storage a sideways drag leads to, in the menu's order: the folder list and the
+// destination picker's chips walk the same row
+class StorageSwipeTargetTest {
+    private val storages = listOf(1, 2, 3)
+
+    @Test
+    fun `a drag to the left goes to the next storage`() {
+        assertEquals(3, storageSwipeTarget(storages, current = 2, direction = -1))
+    }
+
+    @Test
+    fun `a drag to the right goes to the one before`() {
+        assertEquals(1, storageSwipeTarget(storages, current = 2, direction = 1))
+    }
+
+    @Test
+    fun `the ends do not wrap`() {
+        assertNull(storageSwipeTarget(storages, current = 3, direction = -1))
+        assertNull(storageSwipeTarget(storages, current = 1, direction = 1))
+    }
+
+    // a filter pointing at a storage no longer set up has no neighbours to walk to
+    @Test
+    fun `a storage not in the row leads nowhere`() {
+        assertNull(storageSwipeTarget(storages, current = 9, direction = -1))
     }
 }

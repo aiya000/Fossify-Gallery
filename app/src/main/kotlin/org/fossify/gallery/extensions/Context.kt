@@ -771,6 +771,15 @@ fun Context.storageLabel(storageFilter: Int): String {
     }
 }
 
+// The icon a storage is drawn with: in the toolbar's storage menu item, and in the strip a sideways
+// swipe uncovers on the folder list and in the destination picker
+fun storageIconRes(storageFilter: Int) = when {
+    storageFilter == STORAGE_FILTER_PCLOUD -> R.drawable.ic_cloud_vector
+    smbConnectionIdOfFilter(storageFilter) != null -> R.drawable.ic_storage_vector
+    storageFilter == STORAGE_FILTER_ALL -> R.drawable.ic_devices_vector
+    else -> R.drawable.ic_smartphone_vector
+}
+
 // What a share is called on screen (#155): the name the user gave it; with none, "Network share"
 // while it is the only one, as it always was; and the host and share it is on once there are
 // others it has to be told from

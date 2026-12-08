@@ -10,24 +10,16 @@ import android.provider.MediaStore.Images
 import android.provider.MediaStore.Video
 import android.util.Log
 import org.fossify.gallery.helpers.logQuietFailure
-import android.view.MotionEvent
-import android.view.VelocityTracker
-import android.view.ViewConfiguration
-import android.view.animation.DecelerateInterpolator
-import android.widget.FrameLayout
-import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.RelativeLayout
 import android.widget.Toast
 import androidx.recyclerview.widget.RecyclerView
-import kotlin.math.abs
 import org.fossify.commons.dialogs.ConfirmationDialog
 import org.fossify.commons.dialogs.FilePickerDialog
 import org.fossify.commons.dialogs.RadioGroupDialog
 import org.fossify.commons.extensions.appLaunched
 import org.fossify.commons.extensions.appLockManager
 import org.fossify.commons.extensions.areSystemAnimationsEnabled
-import org.fossify.commons.extensions.applyColorFilter
 import org.fossify.commons.extensions.beGone
 import org.fossify.commons.extensions.beVisible
 import org.fossify.commons.extensions.beVisibleIf
@@ -108,7 +100,10 @@ import org.fossify.gallery.extensions.handleMediaManagementPrompt
 import org.fossify.gallery.extensions.availableStorages
 import org.fossify.gallery.extensions.isPCloudPath
 import org.fossify.gallery.extensions.isSmbPath
+import org.fossify.gallery.extensions.storageIconRes
 import org.fossify.gallery.extensions.storageLabel
+import org.fossify.gallery.views.StorageSwipe
+import org.fossify.gallery.helpers.canSwipeStorage
 import org.fossify.gallery.extensions.isRemotePath
 import org.fossify.gallery.extensions.isShownByStorageFilter
 import org.fossify.gallery.extensions.canPullFolderList
@@ -205,11 +200,6 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         // a thousand folders cost a handful of rebuilds rather than a thousand, short enough
         // that the list still visibly fills in
         private const val RECHECK_REDRAW_INTERVAL = 500L
-
-        // a sideways drag of the folder list goes through past this share of the width
-        private const val STORAGE_SWIPE_COMMIT_FRACTION = 5f
-        private const val STORAGE_SWIPE_OUT_MILLIS = 150L
-        private const val STORAGE_SWIPE_IN_MILLIS = 220L
     }
 
     private var mIsPickImageIntent = false
@@ -320,7 +310,7 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         )
 
         binding.directoriesRefreshLayout.setOnRefreshListener { refreshDirectories() }
-        binding.directoriesGrid.addOnItemTouchListener(StorageSwipe())
+        binding.directoriesGrid.addOnItemTouchListener(storageSwipe())
         storeStateVariables()
         checkWhatsNewDialog()
         setupLatestMediaId()
@@ -1120,194 +1110,31 @@ class MainActivity : SimpleActivity(), DirectoryOperationsListener {
         return pCloud && ranAtOnce
     }
 
-    private fun storageIconRes(storageFilter: Int) = when {
-        storageFilter == STORAGE_FILTER_PCLOUD -> R.drawable.ic_cloud_vector
-        smbConnectionIdOfFilter(storageFilter) != null -> R.drawable.ic_storage_vector
-        storageFilter == STORAGE_FILTER_ALL -> R.drawable.ic_devices_vector
-        else -> R.drawable.ic_smartphone_vector
-    }
-
-    // Turns the folder list like a page. Dragged sideways it follows the finger and uncovers
-    // a strip naming the storage it is heading for: the next one to the left, the one before
-    // to the right, in the order of the storage menu (StorageOrder). Let go past a fifth of
-    // the width, or with a fling that way, it goes there; short of that it slides back. Every
-    // other touch stays with the list: this takes over only once a drag is clearly sideways
-    // and the list is not scrolling, and never while the list scrolls horizontally (a sideways
-    // drag is the scroll then), while folders are selected (a drag reorder or a drag selection
-    // ends with a sideways move too), with only the device set up, inside a group or a folder
-    // (#136), or on the side where nothing lies in that direction; see canSwipeStorage()
-    private inner class StorageSwipe : RecyclerView.OnItemTouchListener {
-        private val touchSlop = ViewConfiguration.get(this@MainActivity).scaledTouchSlop
-        private val minFlingVelocity = ViewConfiguration.get(this@MainActivity).scaledMinimumFlingVelocity * 4
-        private var startX = 0f
-        private var startY = 0f
-        private var dragging = false
-        private var animating = false
-        private var target = 0
-
-        // which way the drag that picked the target went: -1 to the left, 1 to the right. With
-        // more than two storages the direction no longer follows from which one was picked
-        private var direction = 0
-        private var velocityTracker: VelocityTracker? = null
-
-        override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = e.x
-                    startY = e.y
-                    dragging = false
-                    velocityTracker?.recycle()
-                    velocityTracker = VelocityTracker.obtain().apply { addMovement(e) }
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    velocityTracker?.addMovement(e)
-                    if (dragging || rv.scrollState != RecyclerView.SCROLL_STATE_IDLE || !canSwipeStorage()) {
-                        return false
-                    }
-
-                    val dx = e.x - startX
-                    val dy = e.y - startY
-                    if (abs(dx) > touchSlop && abs(dx) > abs(dy) * 1.5f) {
-                        target = targetFor(dx)
-                        if (target != 0) {
-                            dragging = true
-                            // the list starts moving from here, not a slop behind the finger
-                            startX = e.x
-                            rv.parent.requestDisallowInterceptTouchEvent(true)
-                            showHint(target, uncoveredOnTheRight = direction < 0)
-                            return true
-                        }
-                    }
-                }
-
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> recycleTracker()
-            }
-
-            return false
-        }
-
-        override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {
-            velocityTracker?.addMovement(e)
-            when (e.actionMasked) {
-                MotionEvent.ACTION_MOVE -> follow(e.x - startX)
-
-                MotionEvent.ACTION_UP -> {
-                    val dx = e.x - startX
-                    velocityTracker?.computeCurrentVelocity(1000)
-                    val velocityX = velocityTracker?.xVelocity ?: 0f
-                    recycleTracker()
-                    dragging = false
-
-                    val towardsTarget = if (direction < 0) dx < 0 else dx > 0
-                    val farEnough = abs(dx) >= rv.width / STORAGE_SWIPE_COMMIT_FRACTION
-                    val flungThatWay = abs(velocityX) >= minFlingVelocity && (if (direction < 0) velocityX < 0 else velocityX > 0)
-                    if (towardsTarget && (farEnough || flungThatWay)) {
-                        commit(target)
-                    } else {
-                        springBack()
-                    }
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    recycleTracker()
-                    dragging = false
-                    springBack()
-                }
-            }
-        }
-
-        override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {}
-
-        // the refresh spinner is no reason to wait: it stands for the recheck of the folders on
-        // screen, which a switch stops anyway (reloadDirectories() raises mShouldStopFetching),
-        // or for a pCloud scan, which runs on in the background and only fills the cache
-        private fun canSwipeStorage(): Boolean = org.fossify.gallery.helpers.canSwipeStorage(
-            storageCount = availableStorages().size,
-            isAnimating = animating,
-            scrollsHorizontally = config.scrollHorizontally,
-            isSelecting = getRecyclerAdapter()?.isSelecting() == true,
-            isInsideGroup = mCurrentGroupId != null,
-            isInsideFolder = mCurrentPathPrefix.isNotEmpty()
-        )
-
-        // The storage a drag in this direction leads to, 0 when there is none that way: the
-        // storages are walked in the order the menu lists them, dragging left towards the next
-        // one and right towards the one before. The ends do not wrap, so a drag off either end
-        // leaves the list where it is
-        private fun targetFor(dx: Float): Int {
-            val storages = availableStorages()
-            val current = storages.indexOf(effectiveStorageFilter())
-            if (current < 0) {
-                return 0
-            }
-
-            direction = if (dx < 0) -1 else 1
-            val next = if (direction < 0) current + 1 else current - 1
-            return storages.getOrElse(next) { 0 }
-        }
-
-        private fun recycleTracker() {
-            velocityTracker?.recycle()
-            velocityTracker = null
-        }
-
-        private fun showHint(storage: Int, uncoveredOnTheRight: Boolean) {
-            val textColor = getProperTextColor()
-            binding.directoriesStorageHintIcon.setImageResource(storageIconRes(storage))
-            binding.directoriesStorageHintIcon.applyColorFilter(textColor)
-            binding.directoriesStorageHintLabel.text = storageLabel(storage)
-            binding.directoriesStorageHintLabel.setTextColor(textColor)
-            (binding.directoriesStorageHintContent.layoutParams as FrameLayout.LayoutParams).gravity =
-                (if (uncoveredOnTheRight) Gravity.END else Gravity.START) or Gravity.CENTER_VERTICAL
-            binding.directoriesStorageHintContent.requestLayout()
-            binding.directoriesStorageHint.alpha = 0f
-            binding.directoriesStorageHint.beVisible()
-        }
-
-        // the list follows the finger towards the target only; the hint fades in with the distance
-        private fun follow(dx: Float) {
-            val clamped = if (direction < 0) minOf(dx, 0f) else maxOf(dx, 0f)
-            binding.directoriesRefreshLayout.translationX = clamped
-            val commitDistance = binding.directoriesRefreshLayout.width / STORAGE_SWIPE_COMMIT_FRACTION
-            binding.directoriesStorageHint.alpha = minOf(1f, abs(clamped) / commitDistance)
-        }
-
-        // the list leaves on the side it was dragged to, the other storage's list comes in from the opposite one
-        private fun commit(storage: Int) {
-            val list = binding.directoriesRefreshLayout
-            val width = list.width.toFloat()
-            val outX = if (direction < 0) -width else width
-            animating = true
-            list.animate()
-                .translationX(outX)
-                .setDuration(STORAGE_SWIPE_OUT_MILLIS)
-                .setInterpolator(DecelerateInterpolator())
-                .withEndAction {
-                    binding.directoriesStorageHint.beGone()
-                    switchStorage(storage)
-                    list.translationX = -outX
-                    list.animate()
-                        .translationX(0f)
-                        .setDuration(STORAGE_SWIPE_IN_MILLIS)
-                        .setInterpolator(DecelerateInterpolator())
-                        .withEndAction { animating = false }
-                        .start()
-                }
-                .start()
-        }
-
-        private fun springBack() {
-            animating = true
-            binding.directoriesStorageHint.animate().alpha(0f).setDuration(STORAGE_SWIPE_OUT_MILLIS).withEndAction { binding.directoriesStorageHint.beGone() }.start()
-            binding.directoriesRefreshLayout.animate()
-                .translationX(0f)
-                .setDuration(STORAGE_SWIPE_OUT_MILLIS)
-                .setInterpolator(DecelerateInterpolator())
-                .withEndAction { animating = false }
-                .start()
-        }
-    }
+    // The folder list turns like a page, see StorageSwipe. Never while the list scrolls
+    // horizontally (a sideways drag is the scroll then), while folders are selected (a drag
+    // reorder or a drag selection ends with a sideways move too), with only the device set up,
+    // or inside a group or a folder (#136); see canSwipeStorage(). The refresh spinner is no
+    // reason to wait: it stands for the recheck of the folders on screen, which a switch stops
+    // anyway (reloadDirectories() raises mShouldStopFetching), or for a pCloud scan, which runs on
+    // in the background and only fills the cache
+    private fun storageSwipe() = StorageSwipe(
+        context = this,
+        page = binding.directoriesRefreshLayout,
+        hint = binding.directoriesStorageHint,
+        storages = { availableStorages() },
+        current = { effectiveStorageFilter() },
+        canSwipe = { isAnimating ->
+            canSwipeStorage(
+                storageCount = availableStorages().size,
+                isAnimating = isAnimating,
+                scrollsHorizontally = config.scrollHorizontally,
+                isSelecting = getRecyclerAdapter()?.isSelecting() == true,
+                isInsideGroup = mCurrentGroupId != null,
+                isInsideFolder = mCurrentPathPrefix.isNotEmpty()
+            )
+        },
+        onSwitch = { switchStorage(it) }
+    )
 
     // Reads the folder list again, out of the cache. The spinner is deliberately not raised here:
     // this is the cache, not the network, and what it costs is the time the grid is empty. The

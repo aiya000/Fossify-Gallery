@@ -83,6 +83,16 @@
             android:textStyle="italic"
             android:visibility="gone" />
 
+        <!-- the storage a sideways drag of the list is heading for, uncovered as the list moves
+             away; laid before the list so that the list is drawn over it, see StorageSwipe -->
+        <include
+            android:id="@+id/directories_storage_hint"
+            layout="@layout/view_storage_swipe_hint"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_above="@+id/directories_group_actions"
+            android:layout_below="@+id/directories_storages" />
+
         <com.qtalk.recyclerviewfastscroller.RecyclerViewFastScroller
             android:id="@+id/directories_fastscroller"
             android:layout_width="match_parent"

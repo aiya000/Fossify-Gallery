@@ -7,6 +7,7 @@ import android.graphics.drawable.RippleDrawable
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.LayoutInflater
+import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import androidx.core.view.updatePadding
@@ -88,10 +89,30 @@ class StorageChips(context: Context, attrs: AttributeSet) : HorizontalScrollView
         select(selectedTag)
     }
 
+    // The selected chip is also scrolled into view: a swipe of the list beside the row walks to
+    // the chips past its edge, and one highlighted out of sight reads as none selected
     fun select(tag: Any?) {
+        var selected: View? = null
         for (i in 0 until itemsLayout.childCount) {
             val chip = itemsLayout.getChildAt(i)
             chip.isActivated = chip.tag == tag
+            if (chip.isActivated) {
+                selected = chip
+            }
+        }
+
+        selected?.let { chip -> post { scrollIntoView(chip) } }
+    }
+
+    private fun scrollIntoView(chip: View) {
+        val visibleWidth = width - paddingLeft - paddingRight
+        if (visibleWidth <= 0) {
+            return
+        }
+
+        when {
+            chip.left < scrollX -> smoothScrollTo(chip.left, 0)
+            chip.right > scrollX + visibleWidth -> smoothScrollTo(chip.right - visibleWidth, 0)
         }
     }
 }

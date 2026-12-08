@@ -23,3 +23,16 @@ fun canSwipeStorage(
     && !isSelecting
     && !isInsideGroup
     && !isInsideFolder
+
+// The storage a sideways drag leads to, null when there is none that way: the storages are walked
+// in the order the menu lists them (StorageOrder), dragging left (direction < 0) towards the next
+// one and right towards the one before. The ends do not wrap, so a drag off either end leaves the
+// list where it is. The folder list and the destination picker's chips walk the same row
+fun storageSwipeTarget(storages: List<Int>, current: Int, direction: Int): Int? {
+    val index = storages.indexOf(current)
+    if (index < 0 || direction == 0) {
+        return null
+    }
+
+    return storages.getOrNull(if (direction < 0) index + 1 else index - 1)
+}
